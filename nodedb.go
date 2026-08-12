@@ -89,8 +89,13 @@ type nodeDB struct {
 	legacyLatestVersion int64            // Latest version of nodeDB in legacy format.
 	nodeCache           cache.Cache      // Cache for nodes in the regular tree that consists of key-value pairs at any version.
 	fastNodeCache       cache.Cache      // Cache for nodes in the fast index that represents only key-value pairs at the latest version.
-	isCommitting        bool             // Flag to indicate that the nodeDB is committing.
-	chCommitting        chan struct{}    // Channel to signal that the committing is done.
+	// Fast-node cache mutations deferred until after the batch commit, so the fast index
+	// cache never diverges from the on-disk fast nodes while a commit is in flight.
+	// See DeleteFastNode / saveFastNodeUnlocked / Commit. Backport of cosmos/iavl#1142.
+	pendingFastNodeAdditions []*fastnode.Node // Fast nodes to add to cache after batch commit.
+	pendingFastNodeRemovals  [][]byte         // Fast node keys to remove from cache after batch commit.
+	isCommitting             bool             // Flag to indicate that the nodeDB is committing.
+	chCommitting             chan struct{}    // Channel to signal that the committing is done.
 }
 
 func newNodeDB(db dbm.DB, cacheSize int, opts Options, lg Logger) *nodeDB {
@@ -329,6 +334,8 @@ func (ndb *nodeDB) SetFastStorageVersionToBatch(latestVersion int64) error {
 }
 
 func (ndb *nodeDB) getStorageVersion() string {
+	ndb.mtx.Lock()
+	defer ndb.mtx.Unlock()
 	return ndb.storageVersion
 }
 
@@ -375,7 +382,9 @@ func (ndb *nodeDB) saveFastNodeUnlocked(node *fastnode.Node, shouldAddToCache bo
 		return fmt.Errorf("error while writing key/val to nodedb batch. Err: %w", err)
 	}
 	if shouldAddToCache {
-		ndb.fastNodeCache.Add(node)
+		// defer adding the node to the cache until after commit, to ensure
+		// that we do not have a period where the tree and the cache differ
+		ndb.pendingFastNodeAdditions = append(ndb.pendingFastNodeAdditions, node)
 	}
 	return nil
 }
@@ -756,7 +765,9 @@ func (ndb *nodeDB) DeleteFastNode(key []byte) error {
 	if err := ndb.batch.Delete(ndb.fastNodeKey(key)); err != nil {
 		return err
 	}
-	ndb.fastNodeCache.Remove(key)
+	// defer removing the node from the cache until after commit, to ensure
+	// that we do not have a period where the tree and the cache differ
+	ndb.pendingFastNodeRemovals = append(ndb.pendingFastNodeRemovals, key)
 	return nil
 }
 
@@ -783,7 +794,7 @@ func (ndb *nodeDB) getFirstNonLegacyVersion() (int64, error) {
 	ndb.mtx.Unlock()
 
 	// Find the first version
-  latestVersion, err := ndb.getLatestVersion()
+	latestVersion, err := ndb.getLatestVersion()
 	if err != nil {
 		return 0, err
 	}
@@ -846,7 +857,7 @@ func (ndb *nodeDB) getFirstVersion() (int64, error) {
 
 	ndb.resetFirstVersion(latestVersion)
 
-  return latestVersion, nil
+	return latestVersion, nil
 }
 
 func (ndb *nodeDB) resetFirstVersion(version int64) {
@@ -945,6 +956,15 @@ func (ndb *nodeDB) resetLatestVersion(version int64) {
 	ndb.mtx.Lock()
 	defer ndb.mtx.Unlock()
 	ndb.latestVersion = version
+}
+
+// getCachedLatestVersion returns the in-memory latest version under the lock, so a reader
+// racing a commit observes a coherent latestVersion rather than a torn/stale read.
+// Backport of cosmos/iavl#1142 (uses Lock() as v1.2.6 nodeDB.mtx is a sync.Mutex).
+func (ndb *nodeDB) getCachedLatestVersion() int64 {
+	ndb.mtx.Lock()
+	defer ndb.mtx.Unlock()
+	return ndb.latestVersion
 }
 
 // hasVersion checks if the given version exists.
@@ -1124,6 +1144,18 @@ func (ndb *nodeDB) Commit() error {
 	if err != nil {
 		return fmt.Errorf("failed to write batch, %w", err)
 	}
+
+	// Now that the batch is durable, apply the deferred fast-node cache mutations while
+	// still holding ndb.mtx, so the cache and the on-disk fast index switch together and
+	// no concurrent GetFastNode can observe one without the other.
+	for _, node := range ndb.pendingFastNodeAdditions {
+		ndb.fastNodeCache.Add(node)
+	}
+	ndb.pendingFastNodeAdditions = nil
+	for _, key := range ndb.pendingFastNodeRemovals {
+		ndb.fastNodeCache.Remove(key)
+	}
+	ndb.pendingFastNodeRemovals = nil
 
 	return nil
 }
